@@ -47,7 +47,7 @@ LAUNCHER = Path(r"D:\Taadaa\Tiktok-video\run_tiktok_upload_avatar.ps1")
 TIKTOK_VIDEO_DIR = Path(r"D:\Taadaa\Tiktok-video")
 BATCH_RUNS_DIR = Path(r"D:\CodexRuntime\tiktok-video\batch-runs")
 LOCK_DIR = Path(os.path.expanduser("~/.codex/device-locks"))
-ADMIN_ADB_SOCKET = os.environ.get("TAADAA_ADMIN_ADB_SOCKET", "tcp:192.168.110.119:5037")
+ADMIN_SSH_HOST = os.environ.get("TAADAA_ADMIN_SSH_HOST", "admin-farm")
 ADMIN_HOST_CONFIG = Path(os.environ.get("TAADAA_ADMIN_HOST_CONFIG", r"D:\Taadaa\machine-config\admin.yaml"))
 
 
@@ -488,64 +488,8 @@ def get_tik_avatar_stats(
         except Exception as e:
             sys.stderr.write(f"Error querying tiktok_tracker.db for Tik {tik}: {e}\n")
 
-    wb_base = workbook_dir or ctx.get("workbook_dir") or WORKBOOK_DIR
-    fn = f"Tik{tik}.xlsx" if tik != 3 else "tik3.xlsx"
-    wb_path = wb_base / fn
-    if not wb_path.exists():
-        return {"unuploaded": [], "uploaded_count": 0, "total_accounts": 0}
-
-    try:
-        import openpyxl
-        wb = openpyxl.load_workbook(str(wb_path), data_only=True, read_only=True)
-        ws = wb["TaiKhoan"] if "TaiKhoan" in wb.sheetnames else wb.active
-        rows = list(ws.iter_rows(values_only=True))
-        if not rows:
-            return {"unuploaded": [], "uploaded_count": 0, "total_accounts": 0}
-
-        header = [str(c or "").strip().lower() for c in rows[0]]
-        id_col = -1
-        ava_col = -1
-        for idx, h in enumerate(header):
-            if h in ("id", "id tiktok", "tiktok id"):
-                id_col = idx
-            if "avatar" in h:
-                ava_col = idx
-
-        if id_col == -1:
-            id_col = 2
-
-        unuploaded = []
-        uploaded_count = 0
-        total_accounts = 0
-        for r in rows[1:]:
-            m_val = r[0]
-            if m_val is None:
-                continue
-            try:
-                m_int = int(m_val)
-            except (ValueError, TypeError):
-                continue
-
-            nick = r[id_col] if id_col < len(r) else None
-            if not nick or str(nick).strip().lower() in ("none", "null", "", "0", "missing_id"):
-                continue
-
-            total_accounts += 1
-            ava = r[ava_col] if (ava_col != -1 and ava_col < len(r)) else None
-            if ava and str(ava).strip().lower() in ("ok", "present", "true", "done", "yes"):
-                uploaded_count += 1
-            else:
-                unuploaded.append(m_int)
-
-        wb.close()
-        return {
-            "unuploaded": sorted(list(set(unuploaded))),
-            "uploaded_count": uploaded_count,
-            "total_accounts": total_accounts
-        }
-    except Exception as e:
-        sys.stderr.write(f"Error reading {fn}: {e}\n")
-        return {"unuploaded": [], "uploaded_count": 0, "total_accounts": 0}
+    # SQLite SSOT la nguon duy nhat; workbook_dir chi con la tham so tuong thich (khong doc Excel).
+    return {"unuploaded": [], "uploaded_count": 0, "total_accounts": 0}
 
 
 def get_unuploaded_machines(
@@ -1078,14 +1022,32 @@ def trigger_avatar_batch(tik: int, machines: list[int], state: dict, host_contex
         else:
             host_cfg = HOST_CONFIG
 
-    cmd = [
-        "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-        "-File", str(LAUNCHER),
-        "-Tik", str(tik),
-        "-ForceAvatarMachineList", machine_list_str,
-        "-MaxParallel", "30",
-        "-HostConfigPath", str(host_cfg),
-    ]
+    is_admin = str(ctx.get("host_id", "kibe")).lower() == "admin"
+    if is_admin:
+        import base64
+        ps_script = (
+            "$env:PYTHONIOENCODING = 'utf-8'\n"
+            "$env:PYTHONUTF8 = '1'\n"
+            f"$env:TAADAA_HOST_CONFIG = '{host_cfg}'\n"
+            "Set-Location 'D:\\Taadaa\\Tiktok-video'\n"
+            f"& powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File '{LAUNCHER}' "
+            f"-Tik {int(tik)} -ForceAvatarMachineList '{machine_list_str}' -MaxParallel 30 -HostConfigPath '{host_cfg}'"
+        )
+        b64 = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+        remote_ps = (
+            "powershell -NoProfile -NonInteractive -WindowStyle Hidden "
+            f"-ExecutionPolicy Bypass -EncodedCommand {b64}"
+        )
+        cmd = ["ssh", "-o", "ConnectTimeout=10", ADMIN_SSH_HOST, remote_ps]
+    else:
+        cmd = [
+            "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", str(LAUNCHER),
+            "-Tik", str(tik),
+            "-ForceAvatarMachineList", machine_list_str,
+            "-MaxParallel", "30",
+            "-HostConfigPath", str(host_cfg),
+        ]
 
     try:
         kwargs = {
@@ -1094,15 +1056,12 @@ def trigger_avatar_batch(tik: int, machines: list[int], state: dict, host_contex
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
             "close_fds": True,
+            "env": dict(os.environ),
         }
-        if str(ctx.get("host_id", "kibe")).lower() == "admin":
-            kwargs["env"] = dict(os.environ)
-            kwargs["env"]["ADB_SERVER_SOCKET"] = os.environ.get("TAADAA_ADMIN_ADB_SOCKET", ADMIN_ADB_SOCKET)
+        # Never let a remote Admin socket setting leak into local or SSH processes.
+        kwargs["env"].pop("ADB_SERVER_SOCKET", None)
+        if is_admin:
             kwargs["env"]["TAADAA_HOST_CONFIG"] = str(host_cfg)
-        else:
-            # Never let a remote Admin setting leak into a local Kibe batch.
-            kwargs["env"] = dict(os.environ)
-            kwargs["env"].pop("ADB_SERVER_SOCKET", None)
         if sys.platform == "win32":
             kwargs["creationflags"] = 0x08000200  # CREATE_NO_WINDOW
         proc = subprocess.Popen(cmd, **kwargs)

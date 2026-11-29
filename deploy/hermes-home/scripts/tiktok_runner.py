@@ -9,6 +9,7 @@ No picker / cohort / manifest dependency.
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import logging
@@ -55,7 +56,9 @@ CLUSTERS: list[dict[str, Any]] = [
         "state_file": ADMIN_RUNTIME_ROOT / "cron-state" / "runner_simple_state.json",
         "artifact_base": ADMIN_RUNTIME_ROOT / "live",
         "host_config": r"D:\Taadaa\machine-config\admin.yaml",
-        "adb_server_socket": "tcp:192.168.110.119:5037",
+        "adb_server_socket": None,
+        "use_ssh": True,
+        "admin_ssh_host": "admin-farm",
     },
 ]
 
@@ -370,17 +373,36 @@ def _preflight_ensure_accounts(row: int, window_key: str, cluster: dict[str, Any
         sys.stdout.flush()
 
         child_env = dict(os.environ)
+        child_env.pop("ADB_SERVER_SOCKET", None)
         if cluster.get("host_config"):
             child_env["TAADAA_HOST_CONFIG"] = cluster["host_config"]
-        if cluster.get("adb_server_socket"):
-            child_env["ADB_SERVER_SOCKET"] = cluster["adb_server_socket"]
+
+        if cluster.get("use_ssh") and cluster_name == "admin":
+            ssh_host = str(cluster.get("admin_ssh_host") or "admin-farm")
+            host_cfg = cluster.get("host_config") or r"D:\Taadaa\machine-config\admin.yaml"
+            ps_script = (
+                "$env:PYTHONIOENCODING = 'utf-8'\n"
+                "$env:PYTHONUTF8 = '1'\n"
+                f"$env:TAADAA_HOST_CONFIG = '{host_cfg}'\n"
+                f"& 'D:/Taadaa/python-envs/automation/Scripts/python.exe' 'D:/Taadaa/tools/ensure_row_accounts.py' {int(row)}"
+            )
+            b64 = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+            remote_ps = (
+                "powershell -NoProfile -NonInteractive -WindowStyle Hidden "
+                f"-ExecutionPolicy Bypass -EncodedCommand {b64}"
+            )
+            preflight_cmd = ["ssh", "-o", "ConnectTimeout=10", ssh_host, remote_ps]
+        else:
+            if cluster.get("adb_server_socket"):
+                child_env["ADB_SERVER_SOCKET"] = cluster["adb_server_socket"]
+            preflight_cmd = [target_python(), str(ensure_script), str(row)]
 
         res = subprocess.run(
-            [target_python(), str(ensure_script), str(row)],
+            preflight_cmd,
             check=False,
             timeout=5400,
             env=child_env,
-            creationflags=0x08000000,
+            creationflags=0x08000000 if sys.platform == "win32" else 0,
         )
         if res and res.returncode == 0:
             marker_payload["status"] = "success"
@@ -395,19 +417,25 @@ def _preflight_ensure_accounts(row: int, window_key: str, cluster: dict[str, Any
         marker.unlink(missing_ok=True)
 
 
-def _get_machines_for_row(row: int, workbook_path: str = ACCOUNT_WORKBOOK) -> list[int]:
+def _ssot_db_path() -> str:
+    return os.environ.get("TAADAA_FARM_MASTER_DB") or r"D:/Taadaa/data/farm_master.db"
+
+
+def _get_machines_for_row(
+    row: int,
+    workbook_path: str = ACCOUNT_WORKBOOK,
+    cluster_name: str | None = None,
+) -> list[int]:
     """Đọc workbook và trả về danh sách machine_id có account hợp lệ ở slot tương ứng."""
-    safe_path = Path(workbook_path)
-    if not safe_path.is_file():
-        sys.stderr.write(f"tiktok_runner: Safe workbook khong ton tai: {safe_path}\n")
-        return []
     # Step 1: Đọc danh sách machine_id từ SQLite SSOT (farm_master.db)
-    ssot_db = r"D:/Taadaa/data/farm_master.db"
-    is_farm_wb = workbook_path == ACCOUNT_WORKBOOK or any(k in str(workbook_path).replace("\\", "/").casefold() for k in ("taadaadata/kibe", "taadaadata/admin"))
-    if is_farm_wb and os.path.exists(ssot_db):
+    ssot_db = _ssot_db_path()
+    if not os.path.exists(ssot_db):
+        sys.stderr.write(f"tiktok_runner: SQLite SSOT khong ton tai: {ssot_db}\n")
+        return []
+    try:
+        import sqlite3
+        conn = sqlite3.connect(f"file:{ssot_db}?mode=ro", uri=True)
         try:
-            import sqlite3
-            conn = sqlite3.connect(f"file:{ssot_db}?mode=ro", uri=True)
             cur = conn.cursor()
             if row == 0:
                 cur.execute(
@@ -423,50 +451,17 @@ def _get_machines_for_row(row: int, workbook_path: str = ACCOUNT_WORKBOOK) -> li
                     "ORDER BY machine_id",
                     (row,),
                 )
-            res = [r[0] for r in cur.fetchall()]
+            machines = sorted(int(r[0]) for r in cur.fetchall() if str(r[0]).strip().isdigit())
+            if cluster_name == "kibe":
+                machines = [m for m in machines if m < 200]
+            elif cluster_name == "admin":
+                machines = [m for m in machines if m >= 200]
+            return machines
+        finally:
             conn.close()
-            return res
-        except Exception:
-            pass
-    # Step 2: Fallback đọc từ workbook Excel
-    for attempt in range(3):
-        try:
-            import openpyxl
-            wb = openpyxl.load_workbook(safe_path, read_only=True)
-            ws = wb.active
-            machine_slots: dict[int, list[object]] = {}
-            for r in ws.iter_rows(min_row=2, values_only=True):
-                if not r or r[0] is None:
-                    continue
-                try:
-                    m_num = int(str(r[0]).strip())
-                except ValueError:
-                    continue
-                machine_slots.setdefault(m_num, []).append(r[2] if len(r) > 2 else None)
-            wb.close()
-            if row == 0:
-                valid_machines: list[int] = []
-                for m, slots in machine_slots.items():
-                    if any(val and str(val).strip() and str(val).strip().lower() != "none" for val in slots):
-                        valid_machines.append(m)
-                return valid_machines
-
-            slot_idx = row - 1
-            valid_machines: list[int] = []
-            for m, slots in machine_slots.items():
-                if slot_idx < len(slots):
-                    val = slots[slot_idx]
-                    if val and str(val).strip() and str(val).strip().lower() != "none":
-                        valid_machines.append(m)
-            return valid_machines
-        except Exception as exc:
-            if attempt < 2:
-                import time
-                time.sleep(1.0)
-                continue
-            sys.stderr.write(f"tiktok_runner: error reading safe workbook after 3 attempts: {exc}\n")
-            return []
-    return []
+    except Exception as exc:
+        sys.stderr.write(f"tiktok_runner: loi doc SQLite SSOT: {exc}\n")
+        return []
 
 
 def _count_valid_accounts_for_row(row: int, workbook_path: str = ACCOUNT_WORKBOOK) -> int:
@@ -521,35 +516,31 @@ def _scrape_pre_session_following(
     # Bước 1: Đọc workbook lấy danh sách tài khoản theo từng máy
     uids: set[str] = set()
     try:
-        import openpyxl
-        wb = openpyxl.load_workbook(account_workbook, read_only=True)
-        ws = wb.active
+        from automation_core import farm_db
+
         machine_slots: dict[int, list[str]] = {}
-        for r in ws.iter_rows(min_row=2, values_only=True):
-            if not r or r[0] is None:
+        for acc in farm_db.load_accounts():
+            if acc.machine is None:
                 continue
-            try:
-                m_num = int(str(r[0]).strip())
-            except ValueError:
-                continue
-            val = r[2] if len(r) > 2 else None
-            u = str(val).strip().lstrip("@") if val and str(val).strip().lower() != "none" else ""
-            machine_slots.setdefault(m_num, []).append(u)
-        wb.close()
+            u = acc.username.strip().lstrip("@")
+            machine_slots.setdefault(acc.machine, []).append("" if u.lower() == "none" else u)
 
         # Bước 2: Xác định row cho từng máy theo dynamic pool hoặc cấu hình
         active_machines = machines if machines else list(machine_slots.keys())
         row_by_machine: dict[int, int] = {}
+        today_iso = now_hcmc().date().isoformat()
         if row == 0 and shift_ca is not None:
             st_path = Path("D:/Taadaa/runtime/kibe/cron-state/shift_pool_cycle_state.json")
             if st_path.exists():
                 try:
                     with open(st_path, "r", encoding="utf-8") as f:
                         st_data = json.load(f)
-                    ca_sessions = st_data.get("today_shift_sessions", {}).get(str(shift_ca), {})
-                    for m_str, r_idx in ca_sessions.items():
-                        if str(m_str).isdigit() and isinstance(r_idx, int) and r_idx > 0:
-                            row_by_machine[int(m_str)] = r_idx
+                    # Chỉ lấy session cache nếu thuộc đúng ngày hôm nay; nếu của ngày cũ, để rỗng để fallback cào cả shift pool
+                    if st_data.get("date") == today_iso:
+                        ca_sessions = st_data.get("today_shift_sessions", {}).get(str(shift_ca), {})
+                        for m_str, r_idx in ca_sessions.items():
+                            if str(m_str).isdigit() and isinstance(r_idx, int) and r_idx > 0:
+                                row_by_machine[int(m_str)] = r_idx
                 except Exception:
                     pass
 
@@ -667,11 +658,112 @@ def _spawn_feed_session(
         "close_fds": True,
         "env": child_env,
     }
-    proc = subprocess.Popen(argv, creationflags=0x08000200, **kwargs)  # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    if sys.platform == "win32":
+        kwargs["creationflags"] = 0x08000200  # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    else:
+        kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(argv, **kwargs)
     sys.stdout.write(
         f"tiktok_runner: spawned Row{row} pid={proc.pid} [host={host_config} socket={adb_server_socket}]\n"
     )
     return 0
+
+
+# Step 1: Launch Admin feed session locally via SSH with detached breakaway flag and fallback
+CREATE_BREAKAWAY_FROM_JOB = 0x01000008
+
+
+def _spawn_admin_feed_session_ssh(
+    cluster: Mapping[str, Any],
+    *,
+    row: int,
+    session_index: int,
+    window_key: str,
+    now: datetime,
+    is_rest_day: bool = False,
+    account_workbook: str | None = None,
+    artifact_base: Path | None = None,
+    host_config: str | None = None,
+    adb_server_socket: str | None = None,
+    machines: list[int] | None = None,
+    shift_ca: int | None = None,
+) -> int | None:
+    ssh_host = str(cluster.get("admin_ssh_host") or "admin-farm")
+    date_str = now.strftime("%Y-%m-%d")
+    time_str = now.strftime("%H%M%S")
+    artifact_dir = f"D:/Taadaa/runtime/admin/live/{date_str}/row-{row}-{time_str}"
+    python_exe = "D:/Taadaa/python-envs/automation/Scripts/python.exe"
+    workbook_path = "D:/OneDrive/TaadaaData/admin/taikhoan_run_safe.xlsx"
+    ps_script = "D:/Taadaa/tiktok-luot nuoi acc/scripts/run-feed-session.ps1"
+
+    # Step 2: Match PowerShell parameter names to run-feed-session.ps1
+    ps_tokens = [
+        "&",
+        f"'{ps_script}'",
+        "-Python",
+        f"'{python_exe}'",
+        "-Row",
+        str(row),
+        "-SessionIndex",
+        str(session_index),
+        "-AllowUploadHook",
+        "-Preset",
+        "full",
+        "-AccountWorkbook",
+        f"'{workbook_path}'",
+        "-ArtifactRoot",
+        f"'{artifact_dir}'",
+        "-SkipAccountWorkbookSync",
+        "-LocalRun",
+        "-MachineStartStaggerMs",
+        "2000,8000",
+        "-RandomizeMachineOrder",
+        "-Run",
+    ]
+    if shift_ca is not None:
+        ps_tokens += ["-ShiftCa", str(shift_ca)]
+    if machines is not None and len(machines) > 0:
+        machines_csv = ",".join(str(m) for m in sorted(set(machines)))
+        ps_tokens += ["-Machines", f"'{machines_csv}'"]
+
+    # Step 3: Build remote PowerShell command for Admin farm
+    ps1_args = " ".join(ps_tokens[2:])
+    ps_script_str = (
+        "$env:PYTHONIOENCODING = 'utf-8'\n"
+        "$env:PYTHONUTF8 = '1'\n"
+        "Set-Location 'D:\\Taadaa\\tiktok-luot nuoi acc'\n"
+        f"& powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\run-feed-session.ps1 -DisableSessionJitter {ps1_args}"
+    )
+    b64_str = base64.b64encode(ps_script_str.encode("utf-16le")).decode("ascii")
+    remote_ps_cmd = f"powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {b64_str}"
+    ssh_cmd = ["ssh", "-o", "ConnectTimeout=10", ssh_host, remote_ps_cmd]
+
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | CREATE_BREAKAWAY_FROM_JOB
+    else:
+        kwargs["start_new_session"] = True
+
+    try:
+        proc = subprocess.Popen(ssh_cmd, **kwargs)
+        sys.stdout.write(
+            f"tiktok_runner: spawned Admin SSH Row{row} pid={proc.pid} host={ssh_host} artifact={artifact_dir}\n"
+        )
+        return 0
+    except Exception as exc:
+        logger.warning(
+            "tiktok_runner [%s]: SSH spawn via %s failed (%s); falling back to _spawn_feed_session",
+            cluster.get("name", "admin"),
+            ssh_host,
+            exc,
+        )
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -681,41 +773,13 @@ def _spawn_feed_session(
 logger = logging.getLogger(__name__)
 
 
-def _is_valid_account_workbook(path: Path) -> bool:
-    try:
-        if not path.is_file() or path.stat().st_size <= 0:
-            return False
-        import openpyxl
-
-        wb = openpyxl.load_workbook(path, read_only=True)
-        try:
-            for ws in wb.worksheets:
-                for row in ws.iter_rows(values_only=True):
-                    if any(isinstance(v, str) and v.strip() for v in row):
-                        return True
-            return False
-        finally:
-            wb.close()
-    except Exception:
-        return False
-
-
 def _resolve_account_workbook(cluster: dict[str, Any]) -> str:
+    """Nguồn dữ liệu là SQLite SSOT; trả về tag đường dẫn cấu hình cũ (không đọc file) nếu DB sẵn sàng."""
+    ssot_db = Path(_ssot_db_path())
     wb_path = str(cluster.get("account_workbook", "") or "")
-    if wb_path and _is_valid_account_workbook(Path(wb_path)):
-        logger.info("account_workbook_selected source=primary path=%s", wb_path)
-        return wb_path
-    runtime_root = cluster.get("runtime_root")
-    if runtime_root:
-        fallback = Path(runtime_root) / "taikhoan_run_safe.xlsx"
-        if _is_valid_account_workbook(fallback):
-            logger.warning(
-                "account_workbook_selected source=fallback path=%s primary=%s",
-                fallback,
-                wb_path,
-            )
-            return str(fallback)
-    logger.error("account_workbook_unavailable primary=%s runtime_root=%s", wb_path, runtime_root)
+    if ssot_db.is_file() and ssot_db.stat().st_size > 0:
+        return wb_path or "sqlite-ssot"
+    logger.error("account_source_unavailable ssot=%s cluster=%s", ssot_db, cluster.get("name"))
     return ""
 
 
@@ -762,11 +826,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if _already_ran(window_key, state_file=cluster_state):
             continue
 
-        preflight_row = effective_feed_row or row
-        if preflight_row > 0:
-            _preflight_ensure_accounts(preflight_row, window_key, cluster=cluster)
+        if effective_feed_row > 0:
+            _preflight_ensure_accounts(effective_feed_row, window_key, cluster=cluster)
 
-        row_machines = _get_machines_for_row(effective_feed_row, workbook_path=cluster_wb)
+        row_machines = _get_machines_for_row(effective_feed_row, workbook_path=cluster_wb, cluster_name=cluster_name)
         valid_count = len(row_machines)
         if valid_count == 0:
             sys.stdout.write(
@@ -813,18 +876,37 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         cluster_host_cfg = cluster.get("host_config")
         cluster_adb_socket = cluster.get("adb_server_socket")
-        rc = _spawn_feed_session(
-            effective_feed_row,
-            session_index,
-            now,
-            is_rest_day=is_rest_day,
-            account_workbook=cluster_wb,
-            artifact_base=cluster_artifact,
-            host_config=cluster_host_cfg,
-            adb_server_socket=cluster_adb_socket,
-            machines=healthy_machines,
-            shift_ca=shift_ca if effective_feed_row == 0 else None,
-        )
+        if cluster.get("use_ssh") and cluster_name == "admin":
+            rc = _spawn_admin_feed_session_ssh(
+                cluster,
+                row=effective_feed_row,
+                session_index=session_index,
+                window_key=window_key,
+                now=now,
+                is_rest_day=is_rest_day,
+                account_workbook=cluster_wb,
+                artifact_base=cluster_artifact,
+                host_config=cluster_host_cfg,
+                adb_server_socket=cluster_adb_socket,
+                machines=healthy_machines,
+                shift_ca=shift_ca if effective_feed_row == 0 else None,
+            )
+            if rc is None:
+                logger.error("tiktok_runner [%s]: SSH spawn failed; refusing 5037 fallback", cluster_name)
+                rc = 1
+        else:
+            rc = _spawn_feed_session(
+                effective_feed_row,
+                session_index,
+                now,
+                is_rest_day=is_rest_day,
+                account_workbook=cluster_wb,
+                artifact_base=cluster_artifact,
+                host_config=cluster_host_cfg,
+                adb_server_socket=cluster_adb_socket,
+                machines=healthy_machines,
+                shift_ca=shift_ca if effective_feed_row == 0 else None,
+            )
         if rc == 0:
             _save_state(row, window_key, now, state_file=cluster_state)
         else:
