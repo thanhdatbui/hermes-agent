@@ -171,8 +171,8 @@ def clear_device_cache(m_num: int, serial: str, cluster: dict) -> tuple[int, str
 
     if cluster.get("ssh_host"):
         cmd = [
-            "python", "D:/Taadaa/tools/admin_ssh.py", "--powershell", "--timeout", "250",
-            f"& '{CHILD_PYTHON}' '{cluster['remote_script']}' --machine {m_num} --serial '{serial}' --widget-pos '{DEFAULT_WIDGET_POS[0]},{DEFAULT_WIDGET_POS[1]}'"
+            CHILD_PYTHON, "D:/Taadaa/tools/admin_ssh.py", "--powershell", "--timeout", "250",
+            f"python '{cluster['remote_script']}' --machine {m_num} --serial '{serial}' --widget-pos '{DEFAULT_WIDGET_POS[0]},{DEFAULT_WIDGET_POS[1]}'"
         ]
     else:
         cmd = [
@@ -181,6 +181,7 @@ def clear_device_cache(m_num: int, serial: str, cluster: dict) -> tuple[int, str
             "--machine", str(m_num),
             "--serial", serial,
             "--widget-pos", f"{DEFAULT_WIDGET_POS[0]},{DEFAULT_WIDGET_POS[1]}",
+            "--lock-held",
         ]
     env = os.environ.copy()
     env["PYTHONPATH"] = r"D:\Taadaa\automation-core\src;D:\Taadaa\tiktok-luot nuoi acc"
