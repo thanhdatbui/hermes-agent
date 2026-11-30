@@ -97,9 +97,6 @@ def sync_file(src: Path, dst: Path, force: bool = False) -> str:
             _atomic_copy(src, dst)
             return "copied"
         if dst_mtime > src_mtime + MTIME_TOLERANCE_S:
-            if src.parent == DEPLOY_SCRIPTS:
-                _atomic_copy(src, dst)
-                return "copied"
             return "skipped"
         if not force:
             sys.stderr.write(f"[SYNC CONFLICT] {src} vs {dst}: mtime ngang nhau nhưng nội dung khác, bỏ qua\n")
