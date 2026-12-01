@@ -28,6 +28,10 @@ import re
 import socket
 import argparse
 import logging
+
+if r"D:\Taadaa\GPM auto\src" not in sys.path:
+    sys.path.insert(0, r"D:\Taadaa\GPM auto\src")
+from gpm_client import acquire_profile_lock, release_profile_lock
 import urllib.parse
 from typing import Optional, Dict, Any, List, Tuple
 from datetime import datetime
@@ -267,6 +271,10 @@ def get_all_gpm_profiles(return_meta: bool = False):
     return (profiles, complete) if return_meta else profiles
 
 def start_gpm_profile(profile_id: str) -> Optional[str]:
+    lock_owner = f"cron_gpm_gmail_nurture:{os.getpid()}"
+    if not acquire_profile_lock(profile_id, owner=lock_owner):
+        logger.warning(f"Profile {profile_id} đang bị cron khác giữ lock, bỏ qua.")
+        return None
     # Vendor contract: GPMLogin Local REST API v3 C# backend requires `addination_args`.
     url = f"{GPM_API_BASE}/profiles/start/{profile_id}?win_scale=0.8&addination_args=--mute-audio&addition_args=--mute-audio"
     log_telemetry_metric("gpm_audio_mute_request", {"profile_id": profile_id, "mute_audio_requested": True, "addination_args": "--mute-audio", "addition_args": "--mute-audio"})
@@ -281,6 +289,7 @@ def start_gpm_profile(profile_id: str) -> Optional[str]:
         except Exception as e:
             logger.warning(f"Thử {attempt+1}: Lỗi GPM API start: {e}")
         time.sleep(2)
+    release_profile_lock(profile_id, owner=lock_owner)
     return None
 
 def stop_gpm_profile(profile_id: str):
@@ -298,6 +307,7 @@ def stop_gpm_profile(profile_id: str):
         requests.get(f"{GPM_API_BASE}/profiles/stop/{profile_id}", timeout=10)
     except Exception as e:
         logger.debug(f"Gọi profiles/stop/{profile_id} (fallback): {e}")
+    release_profile_lock(profile_id, owner=f"cron_gpm_gmail_nurture:{os.getpid()}")
 
 def is_profile_still_running(remote_port: Optional[int] = None, profile_path: Optional[str] = None) -> bool:
     """Kiểm tra xem profile có còn tiến trình chạy không (qua socket port hoặc psutil)."""
