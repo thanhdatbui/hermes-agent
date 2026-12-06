@@ -107,7 +107,7 @@ def upscale_image(input_path: str, scale: int) -> str:
     return temp_path
 
 
-def run_ocr(image_path: str, lang: str = "en-US", with_boxes: bool = False) -> str:
+def _run_winrt_ocr_ps(image_path: str, lang: str = "en-US", with_boxes: bool = False) -> str:
     """Run WinRT OCR on the given image file."""
     abs_path = os.path.abspath(image_path)
     if not os.path.exists(abs_path):
@@ -127,9 +127,10 @@ def run_ocr(image_path: str, lang: str = "en-US", with_boxes: bool = False) -> s
 
     try:
         res = subprocess.run(
-            ["powershell", "-ExecutionPolicy", "Bypass", "-File", ps_file_path],
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", ps_file_path],
             capture_output=True,
             timeout=60,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         text = res.stdout.decode("utf-8", errors="replace")
         if res.returncode != 0:
@@ -141,6 +142,30 @@ def run_ocr(image_path: str, lang: str = "en-US", with_boxes: bool = False) -> s
             os.remove(ps_file_path)
         except Exception:
             pass
+
+
+def run_ocr(image_path: str, lang: str = "en-US", with_boxes: bool = False) -> str:
+    """Run Tesseract OCR (primary, vie model) with WinRT OCR fallback."""
+    # Step 1: Validate image and try Tesseract OCR first
+    abs_path = os.path.abspath(image_path)
+    if not os.path.exists(abs_path):
+        raise FileNotFoundError(f"Image not found: {abs_path}")
+    core_src = r"D:\Taadaa\automation-core\src"
+    if core_src not in sys.path and os.path.isdir(core_src):
+        sys.path.insert(0, core_src)
+    try:
+        from automation_core.ocr import tesseract_ocr_boxes
+        boxes = tesseract_ocr_boxes(abs_path, lang="vie", timeout=60.0)
+        if boxes:
+            if with_boxes:
+                return "\n".join(
+                    f"{t} | Bounds: [{x1}, {y1}, {x2}, {y2}] | Center: ({(x1 + x2) // 2}, {(y1 + y2) // 2})"
+                    for t, (x1, y1, x2, y2) in boxes
+                )
+            return "\n".join(t for t, _ in boxes if t).strip()
+    except Exception:
+        pass
+    return _run_winrt_ocr_ps(image_path, lang=lang, with_boxes=with_boxes)
 
 
 def parse_ocr_boxes(ocr_output: str):
